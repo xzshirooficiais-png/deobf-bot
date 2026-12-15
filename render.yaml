@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: lua-deobf-bot
+    env: docker
+    plan: free
+    buildCommand: ""
+    startCommand: ""
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
