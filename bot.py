@@ -1,26 +1,16 @@
+import os
 import asyncio
 import io
-import os
-import threading
 import discord
 from discord import app_commands
 from fastapi import FastAPI
 import uvicorn
+from contextlib import asynccontextmanager
 
 from detector import detect_obfuscator
 from deobf import full_engine_pipeline
 
-# FastAPI web app for UptimeRobot
-app = FastAPI()
-
-@app.get("/")
-@app.get("/health")
-def health():
-    return {"status": "ok"}
-
-def run_web():
-    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), log_level="warning")
-
+# Discord Bot Setup
 class Bot(discord.Client):
     def __init__(self):
         super().__init__(intents=discord.Intents.default())
@@ -76,8 +66,27 @@ async def err_handler(interaction: discord.Interaction, error: app_commands.AppC
 async def on_ready():
     print(f"Bot logged in as {client.user}")
 
-if __name__ == "__main__":
+# FastAPI Lifespan: Binds port instantly, runs Discord bot safely in background
+@asynccontextmanager
+async def lifespan(app: FastAPI):
     token = os.environ.get("DISCORD_TOKEN")
-    if not token: raise RuntimeError("DISCORD_TOKEN is missing.")
-    threading.Thread(target=run_web, daemon=True).start()
-    client.run(token)
+    if not token:
+        raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
+    
+    # Start Discord bot as an async background task
+    bot_task = asyncio.create_task(client.start(token))
+    yield
+    # Cleanup on shutdown
+    await client.close()
+    bot_task.cancel()
+
+app = FastAPI(lifespan=lifespan)
+
+@app.get("/")
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 10000))
+    uvicorn.run("bot:app", host="0.0.0.0", port=port, log_level="warning")
