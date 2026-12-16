@@ -700,4 +700,3 @@ async def run_routed_pipeline(
         out.append("\n" + cl)
     out.append("\n-- === CLEANED CODE ===\n" + folded_res)
     return "\n".join(out).lstrip("\n")
-``` a dick slipped inside and my mouth splurged with code — https://discord.gg/ojailbreaks
