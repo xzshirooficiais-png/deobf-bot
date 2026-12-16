@@ -17,11 +17,11 @@ local real_insert = table.insert
 local real_concat = table.concat
 local real_floor = math.floor
 
--- Remove sensitive libraries globally
 os, io, debug, package, dofile, loadfile = nil, nil, nil, nil, nil, nil
 
 local logs, layers = {}, {}
 local max_layers = 6
+local proxy_names = setmetatable({}, { __mode = "k" })
 
 local function add_log(msg)
     if #logs < 250 then
@@ -29,51 +29,77 @@ local function add_log(msg)
     end
 end
 
+local function quote_str(s)
+    local esc = s:gsub("\\", "\\\\"):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t"):gsub('"', '\\"')
+    return '"' .. esc .. '"'
+end
+
 local function serialize_arg(v, depth)
     depth = depth or 0
     local t = real_type(v)
     if t == "string" then
         if #v > 250 then
-            return string.format("%q...(len=%d)", v:sub(1, 250), #v)
+            return quote_str(v:sub(1, 250)) .. " --[[ len=" .. #v .. " ]]"
         end
-        return string.format("%q", v)
+        return quote_str(v)
     elseif t == "number" or t == "boolean" or t == "nil" then
         return real_tostring(v)
-    elseif t == "table" and depth < 2 then
-        local parts, count = {}, 0
-        for k, val in pairs(v) do
-            count = count + 1
-            if count > 12 then
-                real_insert(parts, "...")
-                break
-            end
-            real_insert(parts, "[" .. serialize_arg(k, depth + 1) .. "]=" .. serialize_arg(val, depth + 1))
+    elseif t == "table" then
+        if proxy_names[v] then
+            return proxy_names[v]
         end
-        return "{" .. real_concat(parts, ", ") .. "}"
+        if depth < 2 then
+            local parts, count = {}, 0
+            for k, val in pairs(v) do
+                count = count + 1
+                if count > 12 then
+                    real_insert(parts, "...")
+                    break
+                end
+                if real_type(k) == "string" and k:match("^[A-Za-z_][A-Za-z0-9_]*$") then
+                    real_insert(parts, k .. " = " .. serialize_arg(val, depth + 1))
+                else
+                    real_insert(parts, "[" .. serialize_arg(k, depth + 1) .. "] = " .. serialize_arg(val, depth + 1))
+                end
+            end
+            return "{ " .. real_concat(parts, ", ") .. " }"
+        end
     end
     return "<" .. t .. ">"
 end
 
-local function proxy(name)
-    return setmetatable({}, {
+local function proxy(full_name, parent_name, method_name)
+    local tbl = {}
+    proxy_names[tbl] = full_name
+    return setmetatable(tbl, {
         __index = function(_, k)
-            return proxy(name .. "." .. real_tostring(k))
+            local key_str = real_tostring(k)
+            return proxy(full_name .. "." .. key_str, full_name, key_str)
         end,
         __call = function(_, ...)
+            local argc = real_select("#", ...)
+            local start_idx = 1
+            local call_prefix = full_name
+            if argc >= 1 and parent_name and method_name then
+                local first = real_select(1, ...)
+                if proxy_names[first] == parent_name then
+                    call_prefix = parent_name .. ":" .. method_name
+                    start_idx = 2
+                end
+            end
             local rendered = {}
-            for i = 1, real_select("#", ...) do
+            for i = start_idx, argc do
                 real_insert(rendered, serialize_arg(real_select(i, ...)))
             end
-            add_log("[CALL] " .. name .. "(" .. real_concat(rendered, ", ") .. ")")
-            return proxy(name .. "()")
+            add_log(call_prefix .. "(" .. real_concat(rendered, ", ") .. ")")
+            return proxy(full_name .. "()")
         end,
         __tostring = function()
-            return "<Mock:" .. name .. ">"
+            return full_name
         end
     })
 end
 
--- Pure Lua 5.1 bit32 polyfill for XOR/bit unpackers
 local function bit_op(a, b, fn)
     local r, m = 0, 1
     a = (tonumber(a) or 0) % 4294967296
@@ -94,6 +120,14 @@ local safe_bit32 = {
     rshift = function(a, n) return real_floor(((tonumber(a) or 0) % 4294967296) / (2 ^ (tonumber(n) or 0))) end,
 }
 
+local function format_call_args(...)
+    local t = {}
+    for i = 1, real_select("#", ...) do
+        real_insert(t, serialize_arg(real_select(i, ...)))
+    end
+    return real_concat(t, ", ")
+end
+
 local env = {
     _VERSION = _VERSION,
     assert = assert, error = error, ipairs = ipairs, next = next, pairs = pairs,
@@ -103,20 +137,8 @@ local env = {
     rawget = rawget, rawset = rawset, rawequal = rawequal,
     math = math, string = string, table = table, coroutine = coroutine,
     bit32 = safe_bit32, bit = safe_bit32,
-    print = function(...)
-        local t = {}
-        for i = 1, real_select("#", ...) do
-            real_insert(t, real_tostring(real_select(i, ...)))
-        end
-        add_log("[PRINT] " .. real_concat(t, "\t"))
-    end,
-    warn = function(...)
-        local t = {}
-        for i = 1, real_select("#", ...) do
-            real_insert(t, real_tostring(real_select(i, ...)))
-        end
-        add_log("[WARN] " .. real_concat(t, "\t"))
-    end,
+    print = function(...) add_log("print(" .. format_call_args(...) .. ")") end,
+    warn  = function(...) add_log("warn(" .. format_call_args(...) .. ")") end,
     game = proxy("game"), workspace = proxy("workspace"), script = proxy("script"),
     Instance = proxy("Instance"), task = proxy("task"),
     HttpGet = proxy("HttpGet"), request = proxy("request"),
@@ -135,7 +157,6 @@ end
 local function hooked_load(chunk, name)
     if real_type(chunk) == "string" and #layers < max_layers then
         real_insert(layers, chunk)
-        add_log("[LOADSTRING] Captured " .. #chunk .. " bytes")
     end
     local fn, err = real_loadstring(chunk, name)
     if fn then real_setfenv(fn, env) end
@@ -145,7 +166,6 @@ end
 env.loadstring = hooked_load
 env.load = hooked_load
 
--- Break infinite loops after ~1.5M VM instructions
 local ops = 0
 real_sethook(function()
     ops = ops + 2000
@@ -156,14 +176,14 @@ end, "", 2000)
 
 local fn, compile_err = real_loadstring(source, "main")
 if not fn then
-    real_write("-- [SANDBOX COMPILE ERROR] " .. real_tostring(compile_err) .. "\n")
+    real_write("<<<ERROR>>>" .. real_tostring(compile_err) .. "\n")
     return
 end
 
 real_setfenv(fn, env)
 local ok, run_err = real_pcall(fn)
 if not ok then
-    add_log("[RUNTIME STOP] " .. real_tostring(run_err))
+    add_log("-- [Stopped: " .. real_tostring(run_err) .. "]")
 end
 
 for i, layer in ipairs(layers) do
@@ -175,7 +195,7 @@ end
 if #logs > 0 then
     real_write("<<<TRACE_LOGS_START>>>\n")
     for _, l in ipairs(logs) do
-        real_write("-- " .. l .. "\n")
+        real_write(l .. "\n")
     end
     real_write("<<<TRACE_LOGS_END>>>\n")
 end
