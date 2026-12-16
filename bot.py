@@ -73,10 +73,8 @@ async def lifespan(app: FastAPI):
     if not token:
         raise RuntimeError("DISCORD_TOKEN environment variable is missing.")
     
-    # Start Discord bot as an async background task
     bot_task = asyncio.create_task(client.start(token))
     yield
-    # Cleanup on shutdown
     await client.close()
     bot_task.cancel()
 
@@ -89,4 +87,4 @@ def health():
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 10000))
-    uvicorn.run("bot:app", host="0.0.0.0", port=port, log_level="warning")
+    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
