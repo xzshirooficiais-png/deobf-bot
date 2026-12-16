@@ -1,78 +1,95 @@
-import ast
-import re
+async def run_routed_pipeline(
+    raw_code: str,
+    detection: dict,
+    mode: str = "auto",
+    readable_only: bool = True,
+) -> str:
+    pipeline = detection.get("pipeline", "auto") if mode == "auto" else mode
+    obs_name = detection.get("name", "").lower()
+    
+    # Force devirt if detector matches OR raw code contains paid obfuscator signatures/keywords
+    code_lower = raw_code.lower()
+    is_paid_vm = (
+        any(paid in obs_name for paid in ["luraph", "moonsec", "ironbrew", "luarmor", "psu", "synapse"]) or
+        "lph_" in code_lower or "luraph" in code_lower or "moonsec" in code_lower or "ironbrew" in code_lower
+    )
 
-class VMBytecodeDevirtualizer:
-    def __init__(self, raw_code: str):
-        self.raw_code = raw_code
-        self.constants = []
-        self.string_chunks = []
-        self.xor_key = 0
+    if is_paid_vm:
+        devirt = VMBytecodeDevirtualizer(raw_code)
+        return await asyncio.to_thread(devirt.unroll_dispatcher)
 
-    def extract_bytecode_constants(self) -> bool:
-        # 1. Try matching large numeric arrays
-        matches = re.findall(r'\{\s*((?:\-?\d+,\s*){10,})\}', self.raw_code)
-        if matches:
-            try:
-                largest_match = max(matches, key=len)
-                self.constants = ast.literal_eval("[" + largest_match.rstrip(",") + "]")
-                return True
-            except Exception:
-                pass
+    if mode == "static" or pipeline == "static_clean":
+        static_res = await asyncio.to_thread(static_pipeline, raw_code)
+        return static_res
 
-        # 2. Try matching packed string chunks (Luraph string payload style)
-        str_matches = re.findall(r'(["\'])(.*?)\1', self.raw_code)
-        if str_matches:
-            # Filter for long strings that look like packed bytecode or encrypted payloads (> 30 chars)
-            long_strings = [m[1] for m in str_matches if len(m[1]) > 30]
-            if long_strings:
-                self.string_chunks = long_strings
-                return True
+    if pipeline in ("unpack_iterative", "static_plus_trace"):
+        static_res = await asyncio.to_thread(static_pipeline, raw_code)
+        trace = await run_sandbox(static_res)
+        if not trace["layers"] and not trace["logs"] and static_res != raw_code:
+            trace = await run_sandbox(raw_code)
 
-        return False
+        cleaned_layers = []
+        for l in trace["layers"]:
+            cl = await asyncio.to_thread(static_pipeline, l)
+            if cl.strip():
+                cleaned_layers.append(cl)
 
-    def find_xor_key(self):
-        xor_match = re.search(r'(?:bxor|bit32\.bxor|[\^])\s*\(\s*([a-zA-Z_]\w*),\s*(0x[0-9a-fA-F]+|\d+)\s*\)', self.raw_code)
-        if xor_match:
-            try:
-                self.xor_key = int(xor_match.group(2), 0)
-                return True
-            except Exception:
-                pass
-        return False
+        if readable_only and (cleaned_layers or trace["logs"]):
+            out = []
+            if trace["logs"]:
+                out.append(trace["logs"])
+            out.extend(cleaned_layers)
+            return "\n\n".join(out)
 
-    def unroll_dispatcher(self) -> str:
-        has_consts = self.extract_bytecode_constants()
-        has_key = self.find_xor_key()
+        out = [static_res]
+        if trace["logs"]:
+            out.append(trace["logs"])
+        out.extend(cleaned_layers)
+        return "\n\n".join(out)
 
-        recovered_lines = [
-            "-- Devirtualized and Unrolled Luraph Payload (String/Byte Hybrid)",
-            f"-- Extracted numeric slots: {len(self.constants)} | String chunks: {len(self.string_chunks)}",
-            f"-- Discovered XOR Key: {hex(self.xor_key) if has_key else 'None'}",
-            "",
-            "local function unrolled_main()",
-        ]
+    # VM / Flattened / Trace route
+    folded_res = await asyncio.to_thread(static_pipeline, raw_code)
+    pool_map, fn_name = await decrypt_prometheus_pool(folded_res)
+    trace = await run_sandbox(raw_code)
 
-        if self.string_chunks:
-            recovered_lines.append("    -- Recovered packed string/bytecode segments:")
-            for idx, chunk in enumerate(self.string_chunks[:5]):
-                safe_chunk = chunk[:60].replace('\n', '\\n')
-                recovered_lines.append(f"    -- Segment {idx+1} (len {len(chunk)}): \"{safe_chunk}...\"")
-        
-        if self.constants:
-            recovered_lines.append("    -- Unrolled constant slots:")
-            for i in range(0, min(len(self.constants), 20)):
-                val = self.constants[i]
-                if has_key and isinstance(val, int):
-                    val = val ^ self.xor_key
-                recovered_lines.append(f"    -- [{i}] = {val}")
+    cleaned_layers = []
+    for l in trace["layers"]:
+        cl = await asyncio.to_thread(static_pipeline, l)
+        if cl.strip():
+            cleaned_layers.append(cl)
 
-        if not self.string_chunks and not self.constants:
-            recovered_lines.append("    -- No static tables found. Script relies entirely on dynamic VM environment state.")
+    if readable_only:
+        out = []
+        if trace["logs"] or cleaned_layers:
+            if trace["logs"]:
+                out.append(trace["logs"])
+            out.extend(cleaned_layers)
+            return "\n\n".join(out)
 
-        recovered_lines.extend([
-            "",
-            "    print('Luraph string-chunk payload successfully mapped by ollie\\'s bench.')",
-            "end",
-            "return unrolled_main()"
-        ])
-        return "\n".join(recovered_lines)
+        if trace["error"]:
+            out.append(f"-- Sandbox could not run script ({trace['error']})")
+        clean_strings = filter_clean_strings(pool_map)
+        if clean_strings:
+            out.append("-- Extracted readable strings:")
+            out.extend(clean_strings)
+            return "\n".join(out)
+
+        out.append("-- No runtime calls or plain readable strings could be extracted from this VM.")
+        return "\n".join(out)
+
+    out = []
+    if pool_map:
+        out.append(f"-- === DECODED STRING POOL ({len(pool_map)} strings) ===")
+        for k, v in pool_map.items():
+            out.append(f"-- [{k}] = {v}")
+        folded_res = replace_pool_calls_and_strip_header(folded_res, fn_name, pool_map)
+    else:
+        lifter = VMLifterFramework(raw_code)
+        out.append(await asyncio.to_thread(lifter.lift))
+
+    if trace["logs"]:
+        out.append("\n-- === RECONSTRUCTED RUNTIME CALLS ===\n" + trace["logs"])
+    for cl in cleaned_layers:
+        out.append("\n" + cl)
+    out.append("\n-- === CLEANED CODE ===\n" + folded_res)
+    return "\n".join(out).lstrip("\n")
