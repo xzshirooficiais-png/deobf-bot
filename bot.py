@@ -16,6 +16,7 @@ app = FastAPI(title="Lua Deobfuscator & Analyzer")
 class ScriptRequest(BaseModel):
     code: str
     mode: str = "auto"
+    readable_only: bool = True
 
 
 def validate_request(req: ScriptRequest) -> None:
@@ -38,7 +39,12 @@ async def api_detect(req: ScriptRequest):
 async def api_deobfuscate(req: ScriptRequest):
     validate_request(req)
     detection = detect_obfuscator(req.code)
-    output = await run_routed_pipeline(req.code, detection, mode=req.mode)
+    output = await run_routed_pipeline(
+        req.code,
+        detection,
+        mode=req.mode,
+        readable_only=req.readable_only,
+    )
     return {"detection": detection, "output": output}
 
 
@@ -115,6 +121,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
     button.primary:disabled { opacity: 0.6; cursor: not-allowed; }
     button.secondary { cursor: pointer; }
     button.secondary:hover { border-color: var(--muted); }
+    label.toggle {
+      font-size: 0.85rem;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
     textarea {
       width: 100%;
       min-height: 220px;
@@ -175,6 +189,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <option value="trace">Force Sandbox Trace</option>
         </select>
         <button class="primary" id="runBtn">Detect & Deobfuscate</button>
+        <label class="toggle">
+          <input type="checkbox" id="readableOnly" checked />
+          Readable output only (hide VM internals & raw pools)
+        </label>
       </div>
       <textarea id="inputCode" placeholder="Paste obfuscated Lua code here, or choose a .lua / .txt file above..."></textarea>
     </div>
@@ -192,13 +210,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="secondary" id="downloadBtn" disabled>Download .lua</button>
         </div>
       </div>
-      <textarea id="outputCode" readonly placeholder="Deobfuscated output and trace logs will appear here..."></textarea>
+      <textarea id="outputCode" readonly placeholder="Clean deobfuscated output will appear here..."></textarea>
     </div>
   </div>
 
   <script>
     const fileInput = document.getElementById("fileInput");
     const modeSelect = document.getElementById("modeSelect");
+    const readableOnly = document.getElementById("readableOnly");
     const runBtn = document.getElementById("runBtn");
     const inputCode = document.getElementById("inputCode");
     const outputCode = document.getElementById("outputCode");
@@ -236,6 +255,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     runBtn.addEventListener("click", async () => {
       const code = inputCode.value;
       const mode = modeSelect.value;
+      const readable_only = readableOnly.checked;
+
       if (!code.trim()) {
         setStatus("Error", "err", "Paste Lua code or select a file first.");
         return;
@@ -247,12 +268,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
       outputCode.value = "";
 
       try {
-        // Step 1: Detect first
         setStatus("Scanning...", "", "Identifying obfuscator signature...");
         const detRes = await fetch("/api/detect", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, mode }),
+          body: JSON.stringify({ code, mode, readable_only }),
         });
         const detData = await detRes.json();
         if (!detRes.ok) throw new Error(detData.detail || "Detection failed.");
@@ -261,19 +281,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
         const route = mode === "auto" ? det.pipeline : mode;
         const cls = det.is_vm ? "vm" : "clean";
         const vmNote = det.is_vm
-          ? " (Custom VM detected: extracting constants & running sandbox behavioral trace)"
+          ? " (Custom VM/flattened script: reconstructing runtime calls & unpacked layers)"
           : "";
+
         setStatus(
           "Detected: " + det.name,
           cls,
           "Routing to `" + route + "` pipeline..." + vmNote
         );
 
-        // Step 2: Run routed deobfuscation
         const runRes = await fetch("/api/deobfuscate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ code, mode }),
+          body: JSON.stringify({ code, mode, readable_only }),
         });
         const runData = await runRes.json();
         if (!runRes.ok) throw new Error(runData.detail || "Processing failed.");
