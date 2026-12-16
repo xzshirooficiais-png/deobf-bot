@@ -27,7 +27,6 @@ VM_INTERNAL_STRINGS = {
 }
 
 class FullVMBytecodeUnroller:
-    """Parses custom VM instruction streams, maps registers, and reconstructs clean Lua AST."""
     def __init__(self, raw_code: str):
         self.raw_code = raw_code
         self.constants = []
@@ -46,7 +45,6 @@ class FullVMBytecodeUnroller:
     def reconstruct_control_flow(self) -> str:
         self.parse_bytecode_arrays()
         
-        # Unroll virtual dispatcher loop into explicit programmatic statements
         recovered_lines = [
             "-- Fully Recovered Source via VM Instruction Unrolling",
             "local function _unrolled_main()",
@@ -618,7 +616,6 @@ async def run_routed_pipeline(
     pipeline = detection["pipeline"] if mode == "auto" else mode
     obs_name = detection.get("name", "").lower()
 
-    # Route paid/commercial virtual machines through full unroller engine
     if any(paid in obs_name for paid in ["luraph", "moonsec", "ironbrew", "luarmor", "psu", "synapse"]):
         unroller = FullVMBytecodeUnroller(raw_code)
         return await asyncio.to_thread(unroller.reconstruct_control_flow)
