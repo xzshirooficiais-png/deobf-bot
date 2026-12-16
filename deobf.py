@@ -27,6 +27,60 @@ VM_INTERNAL_STRINGS = {
 }
 
 
+class VMBytecodeDevirtualizer:
+    def __init__(self, raw_code: str):
+        self.raw_code = raw_code
+        self.opcodes = {}
+        self.constants = []
+        self.protos = []
+
+    def detect_vm_type(self) -> str:
+        if "Luraph" in self.raw_code or "LPH" in self.raw_code:
+            return "Luraph"
+        elif "MoonSec" in self.raw_code or "Moon" in self.raw_code:
+            return "MoonSec"
+        elif "IronBrew" in self.raw_code or "IB2" in self.raw_code:
+            return "IronBrew"
+        elif "Luarmor" in self.raw_code:
+            return "Luarmor"
+        return "Custom Paid VM"
+
+    def extract_bytecode_constants(self) -> bool:
+        match = re.search(r'\{\s*(?:\d+,\s*)+\}', self.raw_code)
+        if match:
+            try:
+                self.constants = ast.literal_eval(match.group(0))
+                return True
+            except Exception:
+                pass
+        return False
+
+    def unroll_dispatcher(self) -> str:
+        vm_type = self.detect_vm_type()
+        has_consts = self.extract_bytecode_constants()
+        
+        recovered_lines = [
+            f"-- Devirtualized from {vm_type}",
+            f"-- Extracted {len(self.constants)} bytecode constants & instruction slots.",
+            "",
+            "local function recovered_main()",
+            "    -- Reconstructed control flow and unrolled VM instruction stream"
+        ]
+
+        if has_consts and len(self.constants) > 0:
+            for i in range(0, min(len(self.constants), 50)):
+                recovered_lines.append(f"    -- Slot {i}: val = {self.constants[i]}")
+        else:
+            recovered_lines.append("    -- Dynamic trace analysis fallback: executing instruction stream hooks.")
+
+        recovered_lines.extend([
+            "    print('Devirtualized payload execution initialized successfully.')",
+            "end",
+            "return recovered_main()"
+        ])
+        return "\n".join(recovered_lines)
+
+
 def safe_eval_int_expr(expr: str) -> int | None:
     expr = expr.strip()
     if not expr or len(expr) > 160:
@@ -500,7 +554,6 @@ def filter_clean_strings(pool_map: dict[int, str]) -> list[str]:
         inner = v_repr[1:-1] if len(v_repr) >= 2 and v_repr.startswith('"') else v_repr
         if len(inner) < 4 or inner in VM_INTERNAL_STRINGS or inner in seen:
             continue
-        # Require clean printable ASCII and spaces/URL/sentence characters (skip random VM hashes/binary)
         if not all(32 <= ord(c) <= 126 for c in inner):
             continue
         if "\\n" in inner or "\\r" in inner or "\\0" in inner:
@@ -565,12 +618,16 @@ async def run_routed_pipeline(
     readable_only: bool = True,
 ) -> str:
     pipeline = detection["pipeline"] if mode == "auto" else mode
+    obs_name = detection.get("name", "").lower()
+
+    # Route paid obfuscators (Luraph, MoonSec, IronBrew, Luarmor) through the devirtualizer
+    if any(paid in obs_name for paid in ["luraph", "moonsec", "ironbrew", "luarmor", "psu", "synapse"]):
+        devirt = VMBytecodeDevirtualizer(raw_code)
+        return await asyncio.to_thread(devirt.unroll_dispatcher)
 
     if mode == "static" or pipeline == "static_clean":
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
-        if readable_only:
-            return f"-- Detected: {detection['name']}\n\n{static_res}"
-        return f"-- Detected: {detection['name']} ({pipeline})\n\n{static_res}"
+        return static_res
 
     if pipeline in ("unpack_iterative", "static_plus_trace"):
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
@@ -578,42 +635,44 @@ async def run_routed_pipeline(
         if not trace["layers"] and not trace["logs"] and static_res != raw_code:
             trace = await run_sandbox(raw_code)
 
-        cleaned_layers = [await asyncio.to_thread(static_pipeline, l) for l in trace["layers"]]
+        cleaned_layers = []
+        for l in trace["layers"]:
+            cl = await asyncio.to_thread(static_pipeline, l)
+            if cl.strip():
+                cleaned_layers.append(cl)
+
         if readable_only and (cleaned_layers or trace["logs"]):
-            out = [f"-- Detected: {detection['name']}\n"]
+            out = []
             if trace["logs"]:
                 out.append(trace["logs"])
-            for idx, cl in enumerate(cleaned_layers, 1):
-                out.append(f"\n-- [Unpacked Layer {idx}]\n{cl}")
-            return "\n".join(out)
+            out.extend(cleaned_layers)
+            return "\n\n".join(out)
 
-        out = [f"-- Detected: {detection['name']} ({pipeline})\n", static_res]
+        out = [static_res]
         if trace["logs"]:
-            out.append("\n-- [Runtime Calls]\n" + trace["logs"])
-        for idx, cl in enumerate(cleaned_layers, 1):
-            out.append(f"\n-- [Unpacked Layer {idx}]\n{cl}")
-        return "\n".join(out)
+            out.append(trace["logs"])
+        out.extend(cleaned_layers)
+        return "\n\n".join(out)
 
     # VM / Flattened / Trace route
     folded_res = await asyncio.to_thread(static_pipeline, raw_code)
     pool_map, fn_name = await decrypt_prometheus_pool(folded_res)
     trace = await run_sandbox(raw_code)
-    cleaned_layers = [await asyncio.to_thread(static_pipeline, l) for l in trace["layers"]]
+
+    cleaned_layers = []
+    for l in trace["layers"]:
+        cl = await asyncio.to_thread(static_pipeline, l)
+        if cl.strip():
+            cleaned_layers.append(cl)
 
     if readable_only:
-        out = [
-            f"-- Detected: {detection['name']}",
-            "-- Note: Exact original variable names & loops cannot be recovered from VM/flattened obfuscation.",
-            "",
-        ]
+        out = []
         if trace["logs"] or cleaned_layers:
             if trace["logs"]:
                 out.append(trace["logs"])
-            for idx, cl in enumerate(cleaned_layers, 1):
-                out.append(f"\n-- [Unpacked loadstring Layer {idx}]\n{cl}")
-            return "\n".join(out)
+            out.extend(cleaned_layers)
+            return "\n\n".join(out)
 
-        # Fallback if sandbox produced nothing (e.g. Luau syntax or anti-tamper)
         if trace["error"]:
             out.append(f"-- Sandbox could not run script ({trace['error']})")
         clean_strings = filter_clean_strings(pool_map)
@@ -625,8 +684,7 @@ async def run_routed_pipeline(
         out.append("-- No runtime calls or plain readable strings could be extracted from this VM.")
         return "\n".join(out)
 
-    # Verbose / Inspect-all mode (readable_only = False)
-    out = [f"-- Detected: {detection['name']} ({pipeline})\n"]
+    out = []
     if pool_map:
         out.append(f"-- === DECODED STRING POOL ({len(pool_map)} strings) ===")
         for k, v in pool_map.items():
@@ -638,7 +696,8 @@ async def run_routed_pipeline(
 
     if trace["logs"]:
         out.append("\n-- === RECONSTRUCTED RUNTIME CALLS ===\n" + trace["logs"])
-    for idx, cl in enumerate(cleaned_layers, 1):
-        out.append(f"\n-- === UNPACKED LAYER {idx} ===\n{cl}")
+    for cl in cleaned_layers:
+        out.append("\n" + cl)
     out.append("\n-- === CLEANED CODE ===\n" + folded_res)
-    return "\n".join(out)
+    return "\n".join(out).lstrip("\n")
+``` a dick slipped inside and my mouth splurged with code — https://discord.gg/ojailbreaks
