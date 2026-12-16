@@ -18,6 +18,14 @@ POOL_FN_RE = re.compile(
     r"local\s+function\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*\)\s*return\s+([A-Za-z_]\w*)\s*\[\s*[A-Za-z_]\w*\s*-\s*\(?\s*(\d+)\s*\)?\s*\]\s*end"
 )
 
+VM_INTERNAL_STRINGS = {
+    "__metatable", "__index", "__newindex", "__gc", "__len", "__call", "__tostring",
+    "loadstring", "setmetatable", "getmetatable", "getfenv", "setfenv", "unpack",
+    "tonumber", "tostring", "gmatch", "gsub", "char", "byte", "concat", "remove",
+    "floor", "random", "pcall", "xpcall", "error", "math", "string", "table",
+    "Tamper Detected!",
+}
+
 
 def safe_eval_int_expr(expr: str) -> int | None:
     expr = expr.strip()
@@ -231,7 +239,6 @@ def fold_arithmetic_tokens(tokens):
 
 
 def fold_comparisons_and_bools(tokens):
-    """Fold opaque constant predicates (e.g., 5170010 ~= 3707922 -> true) and true/false ternaries."""
     cmp_ops = {
         "==": lambda a, b: a == b,
         "~=": lambda a, b: a != b,
@@ -251,7 +258,6 @@ def fold_comparisons_and_bools(tokens):
             return -int(tokens[idx + 1][1]), idx + 2
         return None, idx
 
-    # Pass 1: Constant integer comparisons
     out = []
     i, n = 0, len(tokens)
     while i < n:
@@ -276,7 +282,6 @@ def fold_comparisons_and_bools(tokens):
         out.append(tokens[i])
         i += 1
 
-    # Pass 2: `not true/false` and `true/false and X or Y`
     tokens = out
     out2 = []
     i, n = 0, len(tokens)
@@ -439,7 +444,6 @@ async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str
         return {}, ""
 
     fn_name, pool_var, offset = m_fn.group(1), m_fn.group(2), int(m_fn.group(3))
-
     stripped = re.sub(r"return\s*\(\s*function\s*\(\s*\.\.\.\s*\)", "", folded_code, count=1)
     cut_match = re.search(r"\breturn\s*\(\s*function\s*\(", stripped)
     if not cut_match:
@@ -455,7 +459,8 @@ async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str
         + prefix
         + f"\nfor _idx, _val in ipairs({pool_var} or {{}}) do\n"
         f"  if type(_val) == 'string' then\n"
-        f"    _w(string.format('%d\\t%q\\n', {offset} + _idx, _val))\n"
+        f"    local _s = _val:gsub('\\\\', '\\\\\\\\'):gsub('\\n', '\\\\n'):gsub('\\r', '\\\\r'):gsub('\"', '\\\\\"')\n"
+        f"    _w(string.format('%d\\t\"%s\"\\n', {offset} + _idx, _s))\n"
         f"  end\n"
         f"end\n"
     )
@@ -477,44 +482,48 @@ async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str
             return {}, ""
 
         pool_map: dict[int, str] = {}
-        report_lines = [f"-- === DECODED STRING POOL ({len(pool_map)} strings) ==="]
         for line in stdout.decode("utf-8", errors="replace").splitlines():
             if "\t" in line:
                 k_str, v_repr = line.split("\t", 1)
                 if k_str.isdigit():
-                    k_int = int(k_str)
-                    pool_map[k_int] = v_repr
-                    report_lines.append(f"-- [{k_int}] = {v_repr}")
-        if not pool_map:
-            return {}, ""
-        report_lines[0] = f"-- === DECODED STRING POOL ({len(pool_map)} strings) ==="
-        return pool_map, "\n".join(report_lines)
+                    pool_map[int(k_str)] = v_repr
+        return pool_map, fn_name
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
+def filter_clean_strings(pool_map: dict[int, str]) -> list[str]:
+    clean = []
+    seen = set()
+    for v_repr in pool_map.values():
+        inner = v_repr[1:-1] if len(v_repr) >= 2 and v_repr.startswith('"') else v_repr
+        if len(inner) < 4 or inner in VM_INTERNAL_STRINGS or inner in seen:
+            continue
+        # Require clean printable ASCII and spaces/URL/sentence characters (skip random VM hashes/binary)
+        if not all(32 <= ord(c) <= 126 for c in inner):
+            continue
+        if "\\n" in inner or "\\r" in inner or "\\0" in inner:
+            continue
+        if "http://" in inner or "https://" in inner or " " in inner or "." in inner or "/" in inner:
+            seen.add(inner)
+            clean.append(v_repr)
+    return clean
+
+
 def replace_pool_calls_and_strip_header(code: str, fn_name: str, pool_map: dict[int, str]) -> str:
     if not pool_map:
         return code
-
     pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(\s*\(?\s*(\d+)\s*\)?\s*\)")
     code = pat.sub(
         lambda m: pool_map[int(m.group(1))] if int(m.group(1)) in pool_map else m.group(0),
         code,
     )
-
     outer = re.search(r"return\s*\(\s*function\s*\(\s*\.\.\.\s*\)", code)
     if outer:
         inner = re.search(r"\breturn\s*\(\s*function\s*\(", code[outer.end():])
         if inner:
-            cut_start = outer.end()
-            cut_end = outer.end() + inner.start()
-            code = (
-                code[:cut_start]
-                + "\n  -- [Removed string-pool decryption header & Base64/Ascii85 tables]\n  "
-                + code[cut_end:]
-            )
+            code = code[: outer.end()] + "\n  -- [Stripped decoder header]\n  " + code[outer.end() + inner.start() :]
     return code
 
 
@@ -536,33 +545,32 @@ async def run_sandbox(code: str, timeout: float = 4.5) -> dict:
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()
-            return {"layers": [], "logs": "-- [SANDBOX TIMEOUT]"}
+            return {"layers": [], "logs": "", "error": "Sandbox timed out"}
 
         raw_out = stdout.decode("utf-8", errors="replace")
+        err_match = re.search(r"<<<ERROR>>>(.*)", raw_out)
         layers = re.findall(r"<<<LAYER_START:\d+>>>\n(.*?)\n<<<LAYER_END>>>", raw_out, re.DOTALL)
         logs_match = re.search(r"<<<TRACE_LOGS_START>>>\n(.*?)\n<<<TRACE_LOGS_END>>>", raw_out, re.DOTALL)
-        logs = logs_match.group(1).strip() if logs_match else raw_out.strip()
-        return {"layers": layers, "logs": logs}
+        logs = logs_match.group(1).strip() if logs_match else ""
+        return {"layers": layers, "logs": logs, "error": err_match.group(1).strip() if err_match else ""}
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
-async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto", strip_vm: bool = True) -> str:
+async def run_routed_pipeline(
+    raw_code: str,
+    detection: dict,
+    mode: str = "auto",
+    readable_only: bool = True,
+) -> str:
     pipeline = detection["pipeline"] if mode == "auto" else mode
-    sections = [
-        "-- [DETECTION REPORT]",
-        f"-- Obfuscator : {detection['name']}",
-        f"-- Route      : {pipeline}",
-        f"-- Indicators : {', '.join(detection['reasons'])}",
-        "",
-    ]
 
     if mode == "static" or pipeline == "static_clean":
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
-        sections.append("-- === STATIC DEOBFUSCATION OUTPUT ===")
-        sections.append(static_res)
-        return "\n".join(sections)
+        if readable_only:
+            return f"-- Detected: {detection['name']}\n\n{static_res}"
+        return f"-- Detected: {detection['name']} ({pipeline})\n\n{static_res}"
 
     if pipeline in ("unpack_iterative", "static_plus_trace"):
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
@@ -570,52 +578,67 @@ async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto"
         if not trace["layers"] and not trace["logs"] and static_res != raw_code:
             trace = await run_sandbox(raw_code)
 
-        for idx, layer in enumerate(trace["layers"], start=1):
-            layer_det = detect_obfuscator(layer)
-            cleaned_layer = await asyncio.to_thread(static_pipeline, layer)
-            sections.append(f"-- === UNPACKED LAYER {idx} (Detected: {layer_det['name']}) ===")
-            sections.append(cleaned_layer + "\n")
+        cleaned_layers = [await asyncio.to_thread(static_pipeline, l) for l in trace["layers"]]
+        if readable_only and (cleaned_layers or trace["logs"]):
+            out = [f"-- Detected: {detection['name']}\n"]
+            if trace["logs"]:
+                out.append(trace["logs"])
+            for idx, cl in enumerate(cleaned_layers, 1):
+                out.append(f"\n-- [Unpacked Layer {idx}]\n{cl}")
+            return "\n".join(out)
 
+        out = [f"-- Detected: {detection['name']} ({pipeline})\n", static_res]
         if trace["logs"]:
-            sections.append("-- === SANDBOX TRACE LOGS ===")
-            sections.append(trace["logs"] + "\n")
+            out.append("\n-- [Runtime Calls]\n" + trace["logs"])
+        for idx, cl in enumerate(cleaned_layers, 1):
+            out.append(f"\n-- [Unpacked Layer {idx}]\n{cl}")
+        return "\n".join(out)
 
-        if not (strip_vm and trace["layers"]):
-            sections.append("-- === STATIC PASS OUTPUT ===")
-            sections.append(static_res)
-        return "\n".join(sections)
+    # VM / Flattened / Trace route
+    folded_res = await asyncio.to_thread(static_pipeline, raw_code)
+    pool_map, fn_name = await decrypt_prometheus_pool(folded_res)
+    trace = await run_sandbox(raw_code)
+    cleaned_layers = [await asyncio.to_thread(static_pipeline, l) for l in trace["layers"]]
 
-    if pipeline in ("vm_triage", "trace"):
-        folded_res = await asyncio.to_thread(static_pipeline, raw_code)
-        pool_map, pool_report = await decrypt_prometheus_pool(folded_res)
+    if readable_only:
+        out = [
+            f"-- Detected: {detection['name']}",
+            "-- Note: Exact original variable names & loops cannot be recovered from VM/flattened obfuscation.",
+            "",
+        ]
+        if trace["logs"] or cleaned_layers:
+            if trace["logs"]:
+                out.append(trace["logs"])
+            for idx, cl in enumerate(cleaned_layers, 1):
+                out.append(f"\n-- [Unpacked loadstring Layer {idx}]\n{cl}")
+            return "\n".join(out)
 
-        if pool_report:
-            sections.append(pool_report + "\n")
-            m_fn = POOL_FN_RE.search(folded_res)
-            if m_fn:
-                folded_res = replace_pool_calls_and_strip_header(folded_res, m_fn.group(1), pool_map)
-        else:
-            lifter = VMLifterFramework(raw_code)
-            lift_report = await asyncio.to_thread(lifter.lift)
-            sections.append(lift_report + "\n")
+        # Fallback if sandbox produced nothing (e.g. Luau syntax or anti-tamper)
+        if trace["error"]:
+            out.append(f"-- Sandbox could not run script ({trace['error']})")
+        clean_strings = filter_clean_strings(pool_map)
+        if clean_strings:
+            out.append("-- Extracted readable strings:")
+            out.extend(clean_strings)
+            return "\n".join(out)
 
-        trace = await run_sandbox(raw_code)
-        for idx, layer in enumerate(trace["layers"], start=1):
-            cleaned_layer = await asyncio.to_thread(static_pipeline, layer)
-            sections.append(f"-- === EXTRACTED LAYER {idx} ===")
-            sections.append(cleaned_layer + "\n")
+        out.append("-- No runtime calls or plain readable strings could be extracted from this VM.")
+        return "\n".join(out)
 
-        if trace["logs"]:
-            sections.append("-- === SANDBOX BEHAVIORAL TRACE ===")
-            sections.append(trace["logs"] + "\n")
+    # Verbose / Inspect-all mode (readable_only = False)
+    out = [f"-- Detected: {detection['name']} ({pipeline})\n"]
+    if pool_map:
+        out.append(f"-- === DECODED STRING POOL ({len(pool_map)} strings) ===")
+        for k, v in pool_map.items():
+            out.append(f"-- [{k}] = {v}")
+        folded_res = replace_pool_calls_and_strip_header(folded_res, fn_name, pool_map)
+    else:
+        lifter = VMLifterFramework(raw_code)
+        out.append(await asyncio.to_thread(lifter.lift))
 
-        has_runtime_intel = bool(trace["layers"] or trace["logs"])
-        if strip_vm and has_runtime_intel:
-            sections.append("-- [Omitted raw state-machine VM boilerplate because sandbox unpacked layers/logs above.]")
-            sections.append("-- [Uncheck 'Hide raw VM code' on the page if you want to inspect the simplified VM body.]")
-        else:
-            sections.append("-- === SIMPLIFIED VM / CONSTANT-FOLDED CODE ===")
-            sections.append(folded_res)
-        return "\n".join(sections)
-
-    return "\n".join(sections)
+    if trace["logs"]:
+        out.append("\n-- === RECONSTRUCTED RUNTIME CALLS ===\n" + trace["logs"])
+    for idx, cl in enumerate(cleaned_layers, 1):
+        out.append(f"\n-- === UNPACKED LAYER {idx} ===\n{cl}")
+    out.append("\n-- === CLEANED CODE ===\n" + folded_res)
+    return "\n".join(out)
