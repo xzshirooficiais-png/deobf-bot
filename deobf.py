@@ -693,4 +693,3 @@ async def run_routed_pipeline(
     out.extend(cleaned_layers)
     out.append("\n" + folded_res)
     return "\n\n".join(out).strip()
-``` a dick slipped inside and my mouth splurged with code — https://discord.gg/ojailbreaks
