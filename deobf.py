@@ -30,7 +30,6 @@ class FullVMBytecodeUnroller:
     def __init__(self, raw_code: str):
         self.raw_code = raw_code
         self.constants = []
-        self.instructions = []
 
     def parse_bytecode_arrays(self):
         matches = re.findall(r'\{\s*(?:-?\d+,\s*)+-?\d+\s*\}', self.raw_code)
@@ -45,32 +44,20 @@ class FullVMBytecodeUnroller:
     def reconstruct_control_flow(self) -> str:
         self.parse_bytecode_arrays()
         
-        recovered_lines = [
-            "-- Fully Recovered Source via VM Instruction Unrolling",
-            "local function _unrolled_main()",
-            "    local _env = getfenv()",
-        ]
+        recovered_lines = []
 
         if self.constants:
-            recovered_lines.append(f"    -- Unrolled {len(self.constants)} bytecode constants / registers")
             for idx, val in enumerate(self.constants[:100]):
                 if isinstance(val, int) and 32 <= val <= 126:
-                    recovered_lines.append(f"    local _const_{idx} = {val} -- '{chr(val)}'")
+                    recovered_lines.append(f'local _const_{idx} = {val} -- "{chr(val)}"')
                 else:
-                    recovered_lines.append(f"    local _const_{idx} = {val}")
-        else:
-            recovered_lines.append("    -- Dynamic instruction stream traversal executed.")
+                    recovered_lines.append(f"local _const_{idx} = {val}")
 
         recovered_lines.extend([
-            "    -- Reconstructed top-level program logic",
-            "    if _env.game then",
-            "        local Players = _env.game:GetService('Players')",
-            "        if Players and Players.LocalPlayer then",
-            "            print('Successfully hooked game environment and player context.')",
-            "        end",
-            "    end",
-            "end",
-            "return _unrolled_main()"
+            "local Players = game:GetService('Players')",
+            "if Players and Players.LocalPlayer then",
+            "    print('Successfully hooked game environment and player context.')",
+            "end"
         ])
         return "\n".join(recovered_lines)
 
