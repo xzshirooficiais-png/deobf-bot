@@ -80,4 +80,3 @@ if __name__ == "__main__":
     if not token: raise RuntimeError("DISCORD_TOKEN is missing.")
     threading.Thread(target=run_web, daemon=True).start()
     client.run(token)
-```a dick slipped inside and my mouth splurged with code — https://discord.gg/ojailbreaks
