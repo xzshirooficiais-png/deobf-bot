@@ -10,6 +10,7 @@ import uvicorn
 from detector import detect_obfuscator
 from deobf import full_engine_pipeline
 
+# FastAPI web app for UptimeRobot
 app = FastAPI()
 
 @app.get("/")
@@ -30,8 +31,8 @@ class Bot(discord.Client):
 client = Bot()
 
 @client.tree.command(name="deobfuscate", description="Comprehensive multi-pass analysis, extraction, and tracing.")
-@app.describe(file="Upload .lua or .txt file", mode="Pipeline analysis mode")
-@app.choices(mode=[
+@app_commands.describe(file="Upload .lua or .txt file", mode="Pipeline analysis mode")
+@app_commands.choices(mode=[
     app_commands.Choice(name="Auto (Static + Lifter + Sandbox)", value="auto"),
     app_commands.Choice(name="Static & Lifter Only", value="static"),
     app_commands.Choice(name="Sandbox Trace Only", value="trace"),
