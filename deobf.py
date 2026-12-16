@@ -360,9 +360,13 @@ def tokens_to_code(tokens, beautify: bool = True) -> str:
             continue
 
         if beautify:
+            # 1. Break before statement keywords (local, if, return, etc.)
             if val in stmt_starters and cur and prev_val not in no_break_before_stmt:
                 flush()
             elif val == "function" and cur and prev_val not in no_break_before_stmt and prev_val != "local":
+                flush()
+            # 2. Break when a function call ends with ')' or '}' and a new statement starts
+            elif prev_val in (")", "}") and kind == "word" and val not in ("and", "or", "then", "do", "else", "elseif"):
                 flush()
 
         no_left_call_space = (
@@ -583,7 +587,6 @@ async def run_routed_pipeline(
                 cleaned_layers.append(cl)
 
         if readable_only:
-            # Prioritize clean unpacked source code if available
             if cleaned_layers:
                 return "\n\n".join(cleaned_layers)
             if trace["logs"]:
@@ -608,7 +611,7 @@ async def run_routed_pipeline(
             cleaned_layers.append(cl)
 
     if readable_only:
-        # 1. If an actual source payload was unpacked, prioritize that
+        # 1. Prioritize clean unpacked source code if available
         if cleaned_layers:
             return "\n\n".join(cleaned_layers)
 
