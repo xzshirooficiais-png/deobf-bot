@@ -615,6 +615,12 @@ async def run_routed_pipeline(
         if clean_strings:
             return "\n".join(clean_strings)
 
+        # Fallback: extract any literal strings longer than 10 characters from the script
+        raw_strings = re.findall(r'["\']([^"\']{10,})["\']', raw_code)
+        if raw_strings:
+            unique_strings = list(dict.fromkeys(raw_strings))
+            return "\n".join(f'"{s}"' for s in unique_strings)
+
         if trace["error"]:
             return f"-- Execution error: {trace['error']}"
 
