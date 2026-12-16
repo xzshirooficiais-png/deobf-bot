@@ -582,14 +582,19 @@ async def run_routed_pipeline(
             if cl.strip():
                 cleaned_layers.append(cl)
 
-        out = []
+        if readable_only:
+            # Prioritize clean unpacked source code if available
+            if cleaned_layers:
+                return "\n\n".join(cleaned_layers)
+            if trace["logs"]:
+                return trace["logs"]
+            return static_res
+
+        out = [static_res]
         if trace["logs"]:
             out.append(trace["logs"])
         out.extend(cleaned_layers)
-
-        if out:
-            return "\n\n".join(out)
-        return static_res
+        return "\n\n".join(out)
 
     # 3. VM / Complex Obfuscators (Prometheus, Luraph, MoonSec, IronBrew, etc.)
     folded_res = await asyncio.to_thread(static_pipeline, raw_code)
@@ -603,19 +608,20 @@ async def run_routed_pipeline(
             cleaned_layers.append(cl)
 
     if readable_only:
-        out = []
+        # 1. If an actual source payload was unpacked, prioritize that
+        if cleaned_layers:
+            return "\n\n".join(cleaned_layers)
+
+        # 2. If it ran VM calls directly without loadstring, return the intercepted calls
         if trace["logs"]:
-            out.append(trace["logs"])
-        out.extend(cleaned_layers)
+            return trace["logs"]
 
-        if out:
-            return "\n\n".join(out)
-
+        # 3. If string pool was decrypted, return printable strings
         clean_strings = filter_clean_strings(pool_map)
         if clean_strings:
             return "\n".join(clean_strings)
 
-        # Fallback: extract any literal strings longer than 10 characters from the script
+        # 4. Fallback: extract literal strings longer than 10 characters
         raw_strings = re.findall(r'["\']([^"\']{10,})["\']', raw_code)
         if raw_strings:
             unique_strings = list(dict.fromkeys(raw_strings))
