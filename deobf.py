@@ -14,6 +14,10 @@ BIN_OPS = {
 }
 UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
 
+POOL_FN_RE = re.compile(
+    r"local\s+function\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*\)\s*return\s+([A-Za-z_]\w*)\s*\[\s*[A-Za-z_]\w*\s*-\s*\(?\s*(\d+)\s*\)?\s*\]\s*end"
+)
+
 
 def safe_eval_int_expr(expr: str) -> int | None:
     expr = expr.strip()
@@ -165,7 +169,6 @@ def tokenize_lua(code: str):
 
 
 def fold_arithmetic_tokens(tokens):
-    """Precedence-safe folding of standalone integer expressions (e.g., 924841 + -924840 -> 1)."""
     safe_left_words = {"return", "and", "or", "not", "then", "do", "else", "elseif", "if", "while", "for", "until", "in"}
     safe_left_syms = {"=", ",", "[", "(", "{", ";", "==", "~=", "<", ">", "<=", ">=", "..", "+=", "-=", "*="}
     bad_right_vals = {".", ":", "(", "[", "^", "/", "*", "%", "+", "-"}
@@ -227,12 +230,99 @@ def fold_arithmetic_tokens(tokens):
     return out
 
 
+def fold_comparisons_and_bools(tokens):
+    """Fold opaque constant predicates (e.g., 5170010 ~= 3707922 -> true) and true/false ternaries."""
+    cmp_ops = {
+        "==": lambda a, b: a == b,
+        "~=": lambda a, b: a != b,
+        "<": lambda a, b: a < b,
+        "<=": lambda a, b: a <= b,
+        ">": lambda a, b: a > b,
+        ">=": lambda a, b: a >= b,
+    }
+    bad_neighbors = {"+", "-", "*", "/", "%", "^", "..", ".", ":", "(", "["}
+    safe_left_words = {"return", "and", "or", "then", "do", "else", "elseif", "if", "while", "for", "until"}
+    safe_left_syms = {"=", ",", "[", "(", "{", ";"}
+
+    def read_int(idx):
+        if idx < len(tokens) and tokens[idx][0] == "num" and tokens[idx][1].isdigit():
+            return int(tokens[idx][1]), idx + 1
+        if idx + 1 < len(tokens) and tokens[idx][1] == "-" and tokens[idx + 1][0] == "num" and tokens[idx + 1][1].isdigit():
+            return -int(tokens[idx + 1][1]), idx + 2
+        return None, idx
+
+    # Pass 1: Constant integer comparisons
+    out = []
+    i, n = 0, len(tokens)
+    while i < n:
+        prev_tok = out[-1] if out else None
+        prev_ok = (
+            prev_tok is None
+            or prev_tok[0] == "comment"
+            or (prev_tok[0] == "word" and prev_tok[1] in safe_left_words)
+            or prev_tok[1] in safe_left_syms
+        )
+        if prev_ok:
+            left_val, after_left = read_int(i)
+            if left_val is not None and after_left < n and tokens[after_left][1] in cmp_ops:
+                right_val, after_right = read_int(after_left + 1)
+                if right_val is not None:
+                    nxt = tokens[after_right] if after_right < n else None
+                    if nxt is None or nxt[1] not in bad_neighbors:
+                        res = cmp_ops[tokens[after_left][1]](left_val, right_val)
+                        out.append(("word", "true" if res else "false"))
+                        i = after_right
+                        continue
+        out.append(tokens[i])
+        i += 1
+
+    # Pass 2: `not true/false` and `true/false and X or Y`
+    tokens = out
+    out2 = []
+    i, n = 0, len(tokens)
+    while i < n:
+        if i + 1 < n and tokens[i][1] == "not" and tokens[i + 1][1] in ("true", "false"):
+            out2.append(("word", "false" if tokens[i + 1][1] == "true" else "true"))
+            i += 2
+            continue
+
+        prev_tok = out2[-1] if out2 else None
+        prev_ok = (
+            prev_tok is None
+            or prev_tok[1] in safe_left_syms
+            or prev_tok[1] in ("return", "then", "do", "else", "elseif")
+        )
+        if prev_ok and i + 4 < n and tokens[i][1] in ("true", "false") and tokens[i + 1][1] == "and" and tokens[i + 3][1] == "or":
+            cond = tokens[i][1]
+            x_tok, y_tok = tokens[i + 2], tokens[i + 4]
+            nxt = tokens[i + 5] if i + 5 < n else None
+            nxt_ok = nxt is None or nxt[1] not in bad_neighbors
+            if nxt_ok and x_tok[0] in ("num", "string", "word") and y_tok[0] in ("num", "string", "word"):
+                if cond == "true" and (x_tok[0] in ("num", "string") or x_tok[1] == "true"):
+                    out2.append(x_tok)
+                    i += 5
+                    continue
+                if cond == "false":
+                    out2.append(y_tok)
+                    i += 5
+                    continue
+
+        out2.append(tokens[i])
+        i += 1
+    return out2
+
+
 def tokens_to_code(tokens, beautify: bool = True) -> str:
     lines, cur = [], []
     indent = 0
+    lua_keywords = {
+        "and", "break", "continue", "do", "else", "elseif", "end", "false", "for",
+        "function", "if", "in", "local", "nil", "not", "or", "repeat", "return",
+        "then", "true", "until", "while",
+    }
     stmt_starters = {"local", "if", "for", "while", "repeat", "return", "break", "continue"}
     no_break_before_stmt = {"=", "(", ",", "{", "return", "local", "and", "or", "not", "+", "-", "*", "/", "%", "..", ":", "."}
-    no_space_left = {"(", ")", "[", "]", ",", ";", ".", ":"}
+    no_space_left = {")", "]", ",", ";", ".", ":"}
     no_space_right = {"(", "[", ".", ":"}
 
     def flush():
@@ -241,17 +331,17 @@ def tokens_to_code(tokens, beautify: bool = True) -> str:
             lines.append(("  " * (max(0, indent) if beautify else 0)) + "".join(cur).strip())
             cur = []
 
-    prev_val = ""
+    prev_kind, prev_val = "", ""
     for kind, val in tokens:
         if val == ";":
             cur.append(";")
             flush()
-            prev_val = ";"
+            prev_kind, prev_val = "sym", ";"
             continue
         if kind == "comment":
             cur.append((" " + val) if cur else val)
             flush()
-            prev_val = ""
+            prev_kind, prev_val = "", ""
             continue
         if val in ("end", "until", "else", "elseif"):
             flush()
@@ -261,7 +351,7 @@ def tokens_to_code(tokens, beautify: bool = True) -> str:
                 flush()
             if val == "else":
                 indent += 1
-            prev_val = val
+            prev_kind, prev_val = kind, val
             continue
 
         if beautify:
@@ -270,9 +360,14 @@ def tokens_to_code(tokens, beautify: bool = True) -> str:
             elif val == "function" and cur and prev_val not in no_break_before_stmt and prev_val != "local":
                 flush()
 
+        no_left_call_space = (
+            val in ("(", "[")
+            and ((prev_kind == "word" and prev_val not in lua_keywords) or prev_val in (")", "]", "}"))
+        )
+
         if not cur:
             cur.append(val)
-        elif val in no_space_left or prev_val in no_space_right:
+        elif val in no_space_left or prev_val in no_space_right or no_left_call_space:
             cur.append(val)
         else:
             cur.append(" " + val)
@@ -280,7 +375,7 @@ def tokens_to_code(tokens, beautify: bool = True) -> str:
         if val in ("then", "do", "repeat"):
             flush()
             indent += 1
-        prev_val = val
+        prev_kind, prev_val = kind, val
 
     flush()
     return "\n".join(lines)
@@ -300,12 +395,11 @@ def fold_string_char(code: str) -> str:
         joined = "".join(chars).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
         return f'"{joined}"'
 
-    prev = None
     for _ in range(5):
-        if prev == code:
+        new_code = pattern.sub(_repl, code)
+        if new_code == code:
             break
-        prev = code
-        code = pattern.sub(_repl, code)
+        code = new_code
     return code
 
 
@@ -330,6 +424,8 @@ def static_pipeline(code: str) -> str:
         tokens = tokenize_lua(code)
         for _ in range(3):
             tokens = fold_arithmetic_tokens(tokens)
+        for _ in range(2):
+            tokens = fold_comparisons_and_bools(tokens)
         code = tokens_to_code(tokens, beautify=True)
     code = fold_string_char(code)
     code = fold_table_concat(code)
@@ -338,17 +434,12 @@ def static_pipeline(code: str) -> str:
 
 
 async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str]:
-    """Safely executes only the outer string-pool decoder loop for WeAreDevs/Prometheus."""
-    m_fn = re.search(
-        r"local\s+function\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*\)\s*return\s+([A-Za-z_]\w*)\s*\[\s*[A-Za-z_]\w*\s*-\s*(\d+)\s*\]\s*end",
-        folded_code,
-    )
+    m_fn = POOL_FN_RE.search(folded_code)
     if not m_fn:
         return {}, ""
 
     fn_name, pool_var, offset = m_fn.group(1), m_fn.group(2), int(m_fn.group(3))
 
-    # Slice out the header wrapper and stop right before the inner flattened VM function
     stripped = re.sub(r"return\s*\(\s*function\s*\(\s*\.\.\.\s*\)", "", folded_code, count=1)
     cut_match = re.search(r"\breturn\s*\(\s*function\s*\(", stripped)
     if not cut_match:
@@ -386,7 +477,7 @@ async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str
             return {}, ""
 
         pool_map: dict[int, str] = {}
-        report_lines = [f"-- === DECODED STRING POOL ({fn_name} -> {pool_var}[idx - {offset}]) ==="]
+        report_lines = [f"-- === DECODED STRING POOL ({len(pool_map)} strings) ==="]
         for line in stdout.decode("utf-8", errors="replace").splitlines():
             if "\t" in line:
                 k_str, v_repr = line.split("\t", 1)
@@ -394,22 +485,37 @@ async def decrypt_prometheus_pool(folded_code: str) -> tuple[dict[int, str], str
                     k_int = int(k_str)
                     pool_map[k_int] = v_repr
                     report_lines.append(f"-- [{k_int}] = {v_repr}")
-        return pool_map, "\n".join(report_lines) if pool_map else ""
+        if not pool_map:
+            return {}, ""
+        report_lines[0] = f"-- === DECODED STRING POOL ({len(pool_map)} strings) ==="
+        return pool_map, "\n".join(report_lines)
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
 
 
-def annotate_pool_calls(code: str, fn_name: str, pool_map: dict[int, str]) -> str:
+def replace_pool_calls_and_strip_header(code: str, fn_name: str, pool_map: dict[int, str]) -> str:
     if not pool_map:
         return code
-    pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(\s*(\d+)\s*\)")
-    return pat.sub(
-        lambda m: f"{fn_name}({m.group(1)} --[[ {pool_map[int(m.group(1))]} ]])"
-        if int(m.group(1)) in pool_map
-        else m.group(0),
+
+    pat = re.compile(rf"\b{re.escape(fn_name)}\s*\(\s*\(?\s*(\d+)\s*\)?\s*\)")
+    code = pat.sub(
+        lambda m: pool_map[int(m.group(1))] if int(m.group(1)) in pool_map else m.group(0),
         code,
     )
+
+    outer = re.search(r"return\s*\(\s*function\s*\(\s*\.\.\.\s*\)", code)
+    if outer:
+        inner = re.search(r"\breturn\s*\(\s*function\s*\(", code[outer.end():])
+        if inner:
+            cut_start = outer.end()
+            cut_end = outer.end() + inner.start()
+            code = (
+                code[:cut_start]
+                + "\n  -- [Removed string-pool decryption header & Base64/Ascii85 tables]\n  "
+                + code[cut_end:]
+            )
+    return code
 
 
 async def run_sandbox(code: str, timeout: float = 4.5) -> dict:
@@ -442,7 +548,7 @@ async def run_sandbox(code: str, timeout: float = 4.5) -> dict:
             os.remove(tmp_path)
 
 
-async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto") -> str:
+async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto", strip_vm: bool = True) -> str:
     pipeline = detection["pipeline"] if mode == "auto" else mode
     sections = [
         "-- [DETECTION REPORT]",
@@ -460,9 +566,6 @@ async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto"
 
     if pipeline in ("unpack_iterative", "static_plus_trace"):
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
-        sections.append("-- === STATIC PASS OUTPUT ===")
-        sections.append(static_res)
-
         trace = await run_sandbox(static_res)
         if not trace["layers"] and not trace["logs"] and static_res != raw_code:
             trace = await run_sandbox(raw_code)
@@ -470,46 +573,49 @@ async def run_routed_pipeline(raw_code: str, detection: dict, mode: str = "auto"
         for idx, layer in enumerate(trace["layers"], start=1):
             layer_det = detect_obfuscator(layer)
             cleaned_layer = await asyncio.to_thread(static_pipeline, layer)
-            sections.append(f"\n-- === UNPACKED LAYER {idx} (Detected: {layer_det['name']}) ===")
-            sections.append(cleaned_layer)
+            sections.append(f"-- === UNPACKED LAYER {idx} (Detected: {layer_det['name']}) ===")
+            sections.append(cleaned_layer + "\n")
 
         if trace["logs"]:
-            sections.append("\n-- === SANDBOX TRACE LOGS ===")
-            sections.append(trace["logs"])
+            sections.append("-- === SANDBOX TRACE LOGS ===")
+            sections.append(trace["logs"] + "\n")
+
+        if not (strip_vm and trace["layers"]):
+            sections.append("-- === STATIC PASS OUTPUT ===")
+            sections.append(static_res)
         return "\n".join(sections)
 
     if pipeline in ("vm_triage", "trace"):
         folded_res = await asyncio.to_thread(static_pipeline, raw_code)
-
-        if detection["is_vm"]:
-            sections.append("-- [NOTE] Control-flow flattening / Custom VM detected.")
-            sections.append("-- Full CFG devirtualization is not generic, but decoded string pools,")
-            sections.append("-- simplified constants, and sandboxed runtime traces are shown below.\n")
-
-        # Try Prometheus / WeAreDevs string-pool decryption
         pool_map, pool_report = await decrypt_prometheus_pool(folded_res)
+
         if pool_report:
-            sections.append(pool_report)
-            m_fn = re.search(r"local\s+function\s+([A-Za-z_]\w*)\s*\(\s*[A-Za-z_]\w*\s*\)\s*return\s+\w+\s*\[", folded_code := folded_res)
+            sections.append(pool_report + "\n")
+            m_fn = POOL_FN_RE.search(folded_res)
             if m_fn:
-                folded_res = annotate_pool_calls(folded_res, m_fn.group(1), pool_map)
+                folded_res = replace_pool_calls_and_strip_header(folded_res, m_fn.group(1), pool_map)
         else:
             lifter = VMLifterFramework(raw_code)
             lift_report = await asyncio.to_thread(lifter.lift)
-            sections.append(lift_report)
+            sections.append(lift_report + "\n")
 
         trace = await run_sandbox(raw_code)
         for idx, layer in enumerate(trace["layers"], start=1):
             cleaned_layer = await asyncio.to_thread(static_pipeline, layer)
-            sections.append(f"\n-- === EXTRACTED LAYER {idx} ===")
-            sections.append(cleaned_layer)
+            sections.append(f"-- === EXTRACTED LAYER {idx} ===")
+            sections.append(cleaned_layer + "\n")
 
         if trace["logs"]:
-            sections.append("\n-- === SANDBOX BEHAVIORAL TRACE ===")
-            sections.append(trace["logs"])
+            sections.append("-- === SANDBOX BEHAVIORAL TRACE ===")
+            sections.append(trace["logs"] + "\n")
 
-        sections.append("\n-- === CONSTANT-FOLDED CODE ===")
-        sections.append(folded_res)
+        has_runtime_intel = bool(trace["layers"] or trace["logs"])
+        if strip_vm and has_runtime_intel:
+            sections.append("-- [Omitted raw state-machine VM boilerplate because sandbox unpacked layers/logs above.]")
+            sections.append("-- [Uncheck 'Hide raw VM code' on the page if you want to inspect the simplified VM body.]")
+        else:
+            sections.append("-- === SIMPLIFIED VM / CONSTANT-FOLDED CODE ===")
+            sections.append(folded_res)
         return "\n".join(sections)
 
     return "\n".join(sections)
