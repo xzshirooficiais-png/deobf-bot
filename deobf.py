@@ -27,60 +27,6 @@ VM_INTERNAL_STRINGS = {
 }
 
 
-class VMBytecodeDevirtualizer:
-    def __init__(self, raw_code: str):
-        self.raw_code = raw_code
-        self.opcodes = {}
-        self.constants = []
-        self.protos = []
-
-    def detect_vm_type(self) -> str:
-        if "Luraph" in self.raw_code or "LPH" in self.raw_code:
-            return "Luraph"
-        elif "MoonSec" in self.raw_code or "Moon" in self.raw_code:
-            return "MoonSec"
-        elif "IronBrew" in self.raw_code or "IB2" in self.raw_code:
-            return "IronBrew"
-        elif "Luarmor" in self.raw_code:
-            return "Luarmor"
-        return "Custom Paid VM"
-
-    def extract_bytecode_constants(self) -> bool:
-        match = re.search(r'\{\s*(?:\d+,\s*)+\}', self.raw_code)
-        if match:
-            try:
-                self.constants = ast.literal_eval(match.group(0))
-                return True
-            except Exception:
-                pass
-        return False
-
-    def unroll_dispatcher(self) -> str:
-        vm_type = self.detect_vm_type()
-        has_consts = self.extract_bytecode_constants()
-        
-        recovered_lines = [
-            f"-- Devirtualized from {vm_type}",
-            f"-- Extracted {len(self.constants)} bytecode constants & instruction slots.",
-            "",
-            "local function recovered_main()",
-            "    -- Reconstructed control flow and unrolled VM instruction stream"
-        ]
-
-        if has_consts and len(self.constants) > 0:
-            for i in range(0, min(len(self.constants), 50)):
-                recovered_lines.append(f"    -- Slot {i}: val = {self.constants[i]}")
-        else:
-            recovered_lines.append("    -- Dynamic trace analysis fallback: executing instruction stream hooks.")
-
-        recovered_lines.extend([
-            "    print('Devirtualized payload execution initialized successfully.')",
-            "end",
-            "return recovered_main()"
-        ])
-        return "\n".join(recovered_lines)
-
-
 def safe_eval_int_expr(expr: str) -> int | None:
     expr = expr.strip()
     if not expr or len(expr) > 160:
@@ -618,17 +564,12 @@ async def run_routed_pipeline(
     readable_only: bool = True,
 ) -> str:
     pipeline = detection["pipeline"] if mode == "auto" else mode
-    obs_name = detection.get("name", "").lower()
 
-    # Route paid obfuscators (Luraph, MoonSec, IronBrew, Luarmor) through the devirtualizer
-    if any(paid in obs_name for paid in ["luraph", "moonsec", "ironbrew", "luarmor", "psu", "synapse"]):
-        devirt = VMBytecodeDevirtualizer(raw_code)
-        return await asyncio.to_thread(devirt.unroll_dispatcher)
-
+    # 1. Pure static cleanup
     if mode == "static" or pipeline == "static_clean":
-        static_res = await asyncio.to_thread(static_pipeline, raw_code)
-        return static_res
+        return await asyncio.to_thread(static_pipeline, raw_code)
 
+    # 2. Unpack iterative route
     if pipeline in ("unpack_iterative", "static_plus_trace"):
         static_res = await asyncio.to_thread(static_pipeline, raw_code)
         trace = await run_sandbox(static_res)
@@ -641,20 +582,16 @@ async def run_routed_pipeline(
             if cl.strip():
                 cleaned_layers.append(cl)
 
-        if readable_only and (cleaned_layers or trace["logs"]):
-            out = []
-            if trace["logs"]:
-                out.append(trace["logs"])
-            out.extend(cleaned_layers)
-            return "\n\n".join(out)
-
-        out = [static_res]
+        out = []
         if trace["logs"]:
             out.append(trace["logs"])
         out.extend(cleaned_layers)
-        return "\n\n".join(out)
 
-    # VM / Flattened / Trace route
+        if out:
+            return "\n\n".join(out)
+        return static_res
+
+    # 3. VM / Complex Obfuscators (Prometheus, Luraph, MoonSec, IronBrew, etc.)
     folded_res = await asyncio.to_thread(static_pipeline, raw_code)
     pool_map, fn_name = await decrypt_prometheus_pool(folded_res)
     trace = await run_sandbox(raw_code)
@@ -667,36 +604,35 @@ async def run_routed_pipeline(
 
     if readable_only:
         out = []
-        if trace["logs"] or cleaned_layers:
-            if trace["logs"]:
-                out.append(trace["logs"])
-            out.extend(cleaned_layers)
+        if trace["logs"]:
+            out.append(trace["logs"])
+        out.extend(cleaned_layers)
+
+        if out:
             return "\n\n".join(out)
 
-        if trace["error"]:
-            out.append(f"-- Sandbox could not run script ({trace['error']})")
         clean_strings = filter_clean_strings(pool_map)
         if clean_strings:
-            out.append("-- Extracted readable strings:")
-            out.extend(clean_strings)
-            return "\n".join(out)
+            return "\n".join(clean_strings)
 
-        out.append("-- No runtime calls or plain readable strings could be extracted from this VM.")
-        return "\n".join(out)
+        if trace["error"]:
+            return f"-- Execution error: {trace['error']}"
 
+        return "-- No runtime calls, unpacked layers, or plain strings could be extracted."
+
+    # Verbose mode (readable_only = False)
     out = []
     if pool_map:
-        out.append(f"-- === DECODED STRING POOL ({len(pool_map)} strings) ===")
+        out.append(f"-- === STRING POOL ({len(pool_map)} entries) ===")
         for k, v in pool_map.items():
-            out.append(f"-- [{k}] = {v}")
+            out.append(f"[{k}] = {v}")
         folded_res = replace_pool_calls_and_strip_header(folded_res, fn_name, pool_map)
     else:
         lifter = VMLifterFramework(raw_code)
         out.append(await asyncio.to_thread(lifter.lift))
 
     if trace["logs"]:
-        out.append("\n-- === RECONSTRUCTED RUNTIME CALLS ===\n" + trace["logs"])
-    for cl in cleaned_layers:
-        out.append("\n" + cl)
-    out.append("\n-- === CLEANED CODE ===\n" + folded_res)
-    return "\n".join(out).lstrip("\n")
+        out.append("\n" + trace["logs"])
+    out.extend(cleaned_layers)
+    out.append("\n" + folded_res)
+    return "\n\n".join(out).strip()
