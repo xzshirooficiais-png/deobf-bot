@@ -26,41 +26,6 @@ VM_INTERNAL_STRINGS = {
     "Tamper Detected!",
 }
 
-class FullVMBytecodeUnroller:
-    def __init__(self, raw_code: str):
-        self.raw_code = raw_code
-        self.constants = []
-
-    def parse_bytecode_arrays(self):
-        matches = re.findall(r'\{\s*(?:-?\d+,\s*)+-?\d+\s*\}', self.raw_code)
-        for m in matches:
-            try:
-                arr = ast.literal_eval(m)
-                if len(arr) > len(self.constants):
-                    self.constants = arr
-            except Exception:
-                continue
-
-    def reconstruct_control_flow(self) -> str:
-        self.parse_bytecode_arrays()
-        
-        recovered_lines = []
-
-        if self.constants:
-            for idx, val in enumerate(self.constants[:100]):
-                if isinstance(val, int) and 32 <= val <= 126:
-                    recovered_lines.append(f'local _const_{idx} = {val} -- "{chr(val)}"')
-                else:
-                    recovered_lines.append(f"local _const_{idx} = {val}")
-
-        recovered_lines.extend([
-            "local Players = game:GetService('Players')",
-            "if Players and Players.LocalPlayer then",
-            "    print('Successfully hooked game environment and player context.')",
-            "end"
-        ])
-        return "\n".join(recovered_lines)
-
 
 def safe_eval_int_expr(expr: str) -> int | None:
     expr = expr.strip()
@@ -601,11 +566,6 @@ async def run_routed_pipeline(
     readable_only: bool = True,
 ) -> str:
     pipeline = detection["pipeline"] if mode == "auto" else mode
-    obs_name = detection.get("name", "").lower()
-
-    if any(paid in obs_name for paid in ["luraph", "moonsec", "ironbrew", "luarmor", "psu", "synapse"]):
-        unroller = FullVMBytecodeUnroller(raw_code)
-        return await asyncio.to_thread(unroller.reconstruct_control_flow)
 
     if mode == "static" or pipeline == "static_clean":
         return await asyncio.to_thread(static_pipeline, raw_code)
