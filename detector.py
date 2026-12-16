@@ -1,25 +1,86 @@
 import re
 
-SIGNATURES = [
-    ("Luraph v14/v15", [r"Luraph", r"LPH_", r"this file was protected using luraph"]),
-    ("Prometheus (Vmify/Strong)", [r"Prometheus", r"\bVmify\b", r"local\s+[a-zA-Z0-9_]+\s*=\s*\{[^\}]{300,}\}"]),
-    ("MoonSec", [r"MoonSec", r"Protected by MoonSec", r"moonsec\.org"]),
-    ("IronBrew / AztupBrew", [r"IronBrew", r"AztupBrew", r"PSU_", r"boronide"]),
-    ("Packed / Multi-Layer Loadstring", [r"loadstring\s*\(", r"load\s*\(", r"string\.char\s*\("]),
-    ("Hex / Decimal Escapes", [r"(\\[0-9]{2,3}){10,}", r"(\\x[0-9a-fA-F]{2}){10,}"]),
-]
 
 def detect_obfuscator(code: str) -> dict:
-    matches = []
-    snippet = code[:10000]
-    for name, patterns in SIGNATURES:
-        for pat in patterns:
-            if re.search(pat, snippet, re.IGNORECASE):
-                matches.append(name)
-                break
+    snippet = code[:15000]
+    reasons = []
 
-    has_vm = any(m in matches for m in ("Luraph v14/v15", "MoonSec", "IronBrew / AztupBrew", "Prometheus (Vmify/Strong)"))
+    # 1. Known Commercial / VM Obfuscators
+    if re.search(r"Luraph|LPH_|this file was protected using luraph", snippet, re.IGNORECASE):
+        return {
+            "id": "luraph",
+            "name": "Luraph VM",
+            "is_vm": True,
+            "pipeline": "vm_triage",
+            "reasons": ["Matched Luraph watermark/LPH prefix"],
+        }
+
+    if re.search(r"MoonSec|Protected by MoonSec|moonsec\.org", snippet, re.IGNORECASE):
+        return {
+            "id": "moonsec",
+            "name": "MoonSec VM",
+            "is_vm": True,
+            "pipeline": "vm_triage",
+            "reasons": ["Matched MoonSec signature"],
+        }
+
+    if re.search(r"IronBrew|AztupBrew|PSU_|boronide", snippet, re.IGNORECASE):
+        return {
+            "id": "ironbrew",
+            "name": "IronBrew / PSU / AztupBrew VM",
+            "is_vm": True,
+            "pipeline": "vm_triage",
+            "reasons": ["Matched IronBrew/PSU/AztupBrew signature"],
+        }
+
+    if re.search(r"Prometheus|\bVmify\b", snippet, re.IGNORECASE):
+        is_vmify = bool(re.search(r"\bVmify\b", snippet, re.IGNORECASE))
+        return {
+            "id": "prometheus_vm" if is_vmify else "prometheus",
+            "name": "Prometheus (Vmify)" if is_vmify else "Prometheus (AST/Mixed)",
+            "is_vm": is_vmify,
+            "pipeline": "vm_triage" if is_vmify else "static_plus_trace",
+            "reasons": ["Matched Prometheus signature"],
+        }
+
+    # 2. Generic Custom VM Heuristic (heavy numeric dispatcher loop)
+    state_branches = len(re.findall(r"\b(?:if|elseif)\s+[a-zA-Z0-9_]+\s*[=<>~]+\s*\d+\s+then\b", snippet))
+    if state_branches >= 15 and re.search(r"\bwhile\b.*\bdo\b", snippet):
+        return {
+            "id": "custom_vm",
+            "name": "Unknown Custom VM / Control-Flow Flattening",
+            "is_vm": True,
+            "pipeline": "vm_triage",
+            "reasons": [f"Detected {state_branches} state-machine branches inside loop"],
+        }
+
+    # 3. Dynamic Packers (load / loadstring wrappers)
+    if re.search(r"\b(?:loadstring|load)\s*\(", code):
+        reasons.append("Found dynamic load/loadstring wrapper")
+        return {
+            "id": "packer",
+            "name": "Dynamic Packer / Loadstring Wrapper",
+            "is_vm": False,
+            "pipeline": "unpack_iterative",
+            "reasons": reasons,
+        }
+
+    # 4. Static Encodings (escapes, string.char, hex)
+    if re.search(r"(\\[0-9]{2,3}){6,}|(\\x[0-9a-fA-F]{2}){6,}|string\.char\s*\(", code):
+        reasons.append("Found byte escapes or string.char encoding")
+        return {
+            "id": "encoding",
+            "name": "String / Byte Encoding",
+            "is_vm": False,
+            "pipeline": "static_clean",
+            "reasons": reasons,
+        }
+
+    # 5. Minified / Plain Lua
     return {
-        "detected": matches or ["Custom / Unrecognized Pattern"],
-        "likely_vm": has_vm,
+        "id": "plain",
+        "name": "Plain / Minified Lua",
+        "is_vm": False,
+        "pipeline": "static_clean",
+        "reasons": ["No VM or packer signatures detected"],
     }
